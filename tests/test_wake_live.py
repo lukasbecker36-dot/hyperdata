@@ -84,6 +84,16 @@ class FakeAster:
     def income(self, sym, a, b):
         return self.income_rows
 
+    def klines(self, sym, interval, start_ms=None, end_ms=None, limit=500):
+        """1h: 24 bars of the given high/low range (none set: no bars, so base size); 5m: one bar per peak set."""
+        if interval == "1h":
+            r = self.ranges.get(sym) if hasattr(self, "ranges") else None
+            if r is None:
+                return []
+            return [[end_ms - (25 - i) * H, "1", str(1 + r), "1", "1", "0", end_ms - (24 - i) * H - 1] for i in range(25)]
+        pk = getattr(self, "peaks", {}).get(sym)
+        return [[start_ms, "1", str(pk), "1", "1", "0", start_ms + 1]] if pk else []
+
     def tick(self, sym, px):
         """Move the mark and fire any trigger orders it crosses."""
         self.marks[sym] = px
@@ -405,3 +415,60 @@ def test_paper_stop_at_entry_after_the_first_take_profit(setup):
     r = wl.closed_trades(tr.dir)[0]
     assert r["reason"] == "stop at entry after +30%"
     assert float(r["price_pnl"]) == pytest.approx(100 * (0.5 * 0.3 + 0.5 * -0.01))
+
+
+def test_size_follows_the_coins_24h_range(setup):
+    tr, ax, clock, msgs, signal = setup
+    tr.step()
+    wl.save_settings(tr.dir, mode="live")
+    ax.ranges = {"HHHUSDT": 0.20, "LLLUSDT": 0.005, "MMMUSDT": 0.045}
+    for s in ("HHHUSDT", "LLLUSDT", "MMMUSDT", "NNNUSDT"):          # NNN: no bars -> base size
+        signal(s, 1.0)
+    tr.step()
+    t = tr.load()["trades"]
+    assert t["HHHUSDT"]["notional"] == pytest.approx(150.0) and t["LLLUSDT"]["notional"] == pytest.approx(50.0)
+    assert t["MMMUSDT"]["notional"] == pytest.approx(100.0) and t["NNNUSDT"]["notional"] == pytest.approx(100.0)
+    assert len(tr.load()["ranges"]) == 3
+    assert any("high third, 1.5x" in m for m in msgs)
+
+
+def test_live_no_progress_exit_at_24h(setup):
+    tr, ax, clock, msgs, signal = setup
+    tr.step()
+    wl.save_settings(tr.dir, mode="live")
+    signal("AAAUSDT", 1.0)
+    signal("BBBUSDT", 1.0)
+    tr.step()
+    ax.peaks = {"AAAUSDT": 1.06, "BBBUSDT": 1.12}                  # BBB traded +12% at some point
+    ax.marks.update(AAAUSDT=0.97, BBBUSDT=0.98)
+    clock.ms += 23 * H
+    tr.step()
+    assert ax.pos["AAAUSDT"] > 0                                    # not yet 24h
+    clock.ms += H
+    tr.step()
+    t = tr.load()["trades"]
+    assert t["AAAUSDT"]["status"] == "closing" and ax.pos["AAAUSDT"] == 0
+    assert ax.pos["BBBUSDT"] > 0 and t["BBBUSDT"].get("noprog_ok")
+    ax.income_rows = [{"incomeType": "REALIZED_PNL", "income": "-3"}]
+    clock.ms += 60_000
+    tr.step()
+    r = wl.closed_trades(tr.dir)[0]
+    assert r["symbol"] == "AAAUSDT" and r["reason"].startswith("no progress") and "+6%" in r["reason"]
+    clock.ms += 10 * H
+    tr.step()
+    assert ax.pos["BBBUSDT"] > 0                                    # checked once; holds to its exits
+
+
+def test_paper_no_progress_exit_at_24h(setup):
+    tr, ax, clock, msgs, signal = setup
+    tr.step()
+    signal("PPPUSDT", 1.0)
+    tr.step()
+    ax.marks["PPPUSDT"] = 1.05
+    clock.ms += H
+    tr.step()
+    ax.marks["PPPUSDT"] = 0.95
+    clock.ms += 24 * H
+    tr.step()
+    r = wl.closed_trades(tr.dir)[0]
+    assert r["reason"].startswith("no progress") and float(r["price_pnl"]) == pytest.approx(-5.0)

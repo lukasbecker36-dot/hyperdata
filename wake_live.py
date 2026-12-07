@@ -14,7 +14,14 @@ Rule (backtest on Aster prices and funding, 46 liquid signals 28 Oct - 19 Nov 20
 Once the +30% half has filled, the rest gets a stop at entry (STOP_MARKET, closePosition): backtest
 27 Nov on 54 signals, +$432 vs +$387 with no stop, no +100% runner cut (stops at entry..+10% all
 ~+$430-440; +15% and up start cutting runners). Before that there's no stop: at 2x isolated the
-liquidation (~-48%) is the stop. Aster rejects LIMIT sells more than
+liquidation (~-48%) is the stop, except:
+No-progress exit (7 Dec, 75 signals): a trade that hasn't traded +10% above entry by 24h (and hasn't
+filled its +30% half) is sold at market. +$650 vs +$506, max drawdown -$53 vs -$91; every 12-30h /
++5-12% variant beat the live rule. Losers almost never got going (median peak +5%).
+Size by volatility: the coin's mean hourly high/low range over the last 24h, against the past signals'
+(backtest seed + every live entry): low third 0.5x, middle 1x, high third 1.5x of `size` (+$667 vs +$506
+on the same 75; the quietest third lost money, 24% winners). /wl settings: vol_sizing on|off.
+Both apply to trades opened after 7 Dec 2026 only. Aster rejects LIMIT sells more than
 10% above the mark (PERCENT_PRICE), so the take-profits are trigger orders resting on Aster;
 they fire even while this service is down.
 
@@ -34,6 +41,7 @@ Env: WAKE_ASTER_SIGNER (API agent wallet address), WAKE_ASTER_KEY (its private k
 import argparse
 import csv
 import json
+import logging
 import os
 import threading
 import time
@@ -44,6 +52,8 @@ from pathlib import Path
 import requests
 
 import telegram_notify as tg
+
+log = logging.getLogger("wake_live")
 
 HOUR_MS = 3_600_000
 WAKE_DIR = os.environ.get("WAKE_DATADIR", "/opt/hyperdata/wakewatch")
@@ -56,6 +66,15 @@ MAX_CHASE = 0.05                        # skip if Aster's ask is > 5% above the 
 PAPER_FEE = 0.0004                      # Aster taker, per side (paper P&L)
 LOOP_S = 30
 COSTS_S = 600                           # open live trades: funding/fees re-read from Aster this often
+NOPROG_H, NOPROG_PEAK = 24, 0.10         # out at 24h if it never traded +10% above entry (before the +30% half)
+SIZE_TIERS = (0.5, 1.0, 1.5)             # x size, by the coin's 24h mean hourly high/low range: low/mid/high third
+# the range of the 75 backtest signals (28 Oct - 5 Dec 2026); live entries are added, cutoffs = its terciles
+RANGE_SEED = (0.0656, 0.0119, 0.0732, 0.1162, 0.0992, 0.0660, 0.0946, 0.0517, 0.0745, 0.0091, 0.0354, 0.1067, 0.0474,
+              0.0327, 0.0589, 0.1456, 0.0307, 0.0679, 0.0230, 0.0245, 0.0235, 0.0201, 0.0294, 0.0280, 0.0149, 0.0246,
+              0.0401, 0.0517, 0.1082, 0.0136, 0.1242, 0.0094, 0.1128, 0.0206, 0.0535, 0.0150, 0.0419, 0.0570, 0.0665,
+              0.0701, 0.0094, 0.0602, 0.0255, 0.1106, 0.0115, 0.0213, 0.0681, 0.0510, 0.0198, 0.0313, 0.0999, 0.0073,
+              0.1032, 0.0404, 0.2325, 0.0267, 0.0395, 0.0576, 0.0262, 0.0677, 0.0475, 0.2629, 0.2375, 0.0367, 0.0768,
+              0.0632, 0.0244, 0.0535, 0.0442, 0.0299, 0.0450, 0.1149, 0.0705, 0.0463, 0.3640)
 DEFAULTS = {"enabled": True, "mode": "paper", "size": 100.0, "lev": 2, "max_open": 10,
             "halt_loss": 250.0, "trigger": "MARK_PRICE"}
 TRADE_COLS = ["signal_ms", "symbol", "mode", "entry", "qty", "notional", "opened_ms", "closed_ms",
@@ -206,6 +225,14 @@ class Aster:
             except AsterError as e:
                 if str(e.code) != "-4046" and "no need" not in str(e).lower():
                     raise
+
+    def klines(self, sym, interval, start_ms=None, end_ms=None, limit=500):
+        p = {"symbol": sym, "interval": interval, "limit": str(limit)}
+        if start_ms:
+            p["startTime"] = str(int(start_ms))
+        if end_ms:
+            p["endTime"] = str(int(end_ms))
+        return self.req("GET", "/fapi/v1/klines", p)
 
     def income(self, sym, start_ms, end_ms):
         return self.req("GET", "/fapi/v3/income", {"symbol": sym, "startTime": str(int(start_ms)),
@@ -388,18 +415,57 @@ class Trader:
             return f"Aster mark {prem[sym][0]:.6g} already {prem[sym][0] / mark - 1:+.0%} above the signal"
         return None
 
+    def _range24(self, sym, now):
+        """Mean (high/low - 1) of the last 24 closed 1h bars, or None if Aster didn't answer."""
+        try:
+            k = self.ax.klines(sym, "1h", end_ms=now - 1, limit=25)
+        except Exception as e:                           # sizing only: never block an entry on it
+            log.warning(f"{sym} klines failed: {e}")
+            return None
+        k = [b for b in k if int(b[6]) < now][-24:] if k else []
+        if len(k) < 12:
+            return None
+        return sum(float(b[2]) / float(b[3]) - 1 for b in k if float(b[3]) > 0) / len(k)
+
+    def _size(self, st, cfg, sym, now):
+        """(dollar size, its tier label) for a new entry: the coin's 24h hourly range against past signals."""
+        base = float(cfg["size"])
+        if not cfg.get("vol_sizing", True):
+            return base, ""
+        rng = self._range24(sym, now)
+        if rng is None:
+            return base, "range n/a, base size"
+        hist = sorted(list(RANGE_SEED) + st.setdefault("ranges", []))
+        lo, hi = hist[len(hist) // 3], hist[2 * len(hist) // 3]
+        st["ranges"].append(round(rng, 5))
+        i = 0 if rng < lo else 1 if rng < hi else 2
+        return base * SIZE_TIERS[i], f"24h range {rng:.1%}/h: {('low', 'mid', 'high')[i]} third, {SIZE_TIERS[i]:g}x"
+
+    def _peak(self, sym, t, now):
+        """Highest trade price since entry (Aster 5m bars), falling back to the marks this trader saw."""
+        hi = t.get("hi") or t["entry"]
+        try:
+            k = self.ax.klines(sym, "5m", start_ms=t["opened_ms"], end_ms=now, limit=500)
+            if k:
+                hi = max(hi, max(float(b[2]) for b in k))
+        except Exception as e:
+            log.warning(f"{sym} klines failed: {e}")
+        return hi
+
     def _open_paper(self, st, cfg, sym, ts, prem, now):
         px = prem[sym][0]
-        t = {"mode": "paper", "signal_ms": ts, "opened_ms": now, "entry": px, "notional": float(cfg["size"]),
-             "qty": float(cfg["size"]) / px, "left": 1.0, "legs": [{"frac": f, "lv": lv, "hit": False} for f, lv in LEGS],
+        size, why = self._size(st, cfg, sym, now)
+        t = {"mode": "paper", "signal_ms": ts, "opened_ms": now, "entry": px, "notional": size, "size_why": why, "noprog_rule": True,
+             "qty": size / px, "left": 1.0, "legs": [{"frac": f, "lv": lv, "hit": False} for f, lv in LEGS],
              "realised": 0.0, "funding": 0.0, "next_fund": prem[sym][2], "rate": prem[sym][1], "last": px, "hi": px}
         st["trades"][sym] = t
-        self.notify(f"📝 wake paper BUY {sym} ${t['notional']:.0f} @ {px:.6g} · half off +30% "
-                    f"@ {px * 1.3:.6g}, rest +100% @ {px * 2:.6g}, else out at 72h")
+        self.notify(f"📝 wake paper BUY {sym} ${t['notional']:.0f} @ {px:.6g}" + (f" ({why})" if why else "")
+                    + f" · half off +30% @ {px * 1.3:.6g}, rest +100% @ {px * 2:.6g}, "
+                    f"out at {NOPROG_H}h if never +{NOPROG_PEAK:.0%}, else 72h")
 
     def _open_live(self, st, cfg, sym, ts, mark, now):
         tick, step, min_not = self.ax.specs()[sym]
-        size, lev = float(cfg["size"]), int(cfg["lev"])
+        (size, why), lev = self._size(st, cfg, sym, now), int(cfg["lev"])
         avail = self.ax.available()
         if avail < 1.15 * size / lev:
             self.notify(f"⏭ wake live skipped {sym}: ${avail:.0f} available, needs ${1.15 * size / lev:.0f} "
@@ -413,7 +479,8 @@ class Trader:
         self.ax.setup(sym, lev)
         cid = f"wk-{sym}-{ts // 1000}"[:36]
         st["trades"][sym] = {"mode": "live", "status": "opening", "cid": cid, "signal_ms": ts, "opened_ms": now,
-                             "lev": lev, "notional": size, "trigger": cfg["trigger"]}
+                             "lev": lev, "notional": size, "trigger": cfg["trigger"], "size_why": why,
+                             "noprog_rule": True}
         self.save(st)                                   # a crash from here on is recovered by client id
         try:
             r = self.ax.order(symbol=sym, side="BUY", type="MARKET", quantity=format(qty, "f"), newClientOrderId=cid)
@@ -439,9 +506,11 @@ class Trader:
         t.update(status="open", entry=px, qty=format(qty, "f"), notional=float(qty) * px,
                  legs=[{"frac": f, "lv": lv, "oid": None, "filled": False} for f, lv in LEGS])
         self._place_legs(sym, t)
-        self.notify(f"🟢 <b>wake LIVE BUY {sym}</b> {t['qty']} @ {px:.6g} (${t['notional']:.0f}, {t['lev']}x isolated)\n"
+        t["hi"] = px
+        self.notify(f"🟢 <b>wake LIVE BUY {sym}</b> {t['qty']} @ {px:.6g} (${t['notional']:.0f}, {t['lev']}x isolated"
+                    + (f"; {t['size_why']}" if t.get("size_why") else "") + ")\n"
                     f"  take-profits: half @ {px * 1.3:.6g} (+30%), rest @ {px * 2:.6g} (+100%) · "
-                    f"out by {time.strftime('%a %H:%M', time.gmtime(t['opened_ms'] / 1000 + HOLD_H * 3600))} UTC")
+                    f"out at {NOPROG_H}h if it never trades {px * (1 + NOPROG_PEAK):.6g} (+{NOPROG_PEAK:.0%}) · out by {time.strftime('%a %H:%M', time.gmtime(t['opened_ms'] / 1000 + HOLD_H * 3600))} UTC")
 
     def _place_legs(self, sym, t):
         tick, step, _ = self.ax.specs()[sym]
@@ -511,10 +580,16 @@ class Trader:
                     t["stop_armed"] = True                    # from the next mark on
                     self.notify(f"💰 wake paper {sym}: sold {f:.0%} at +{leg['lv']:.0%}")
         age_h = (now - t["opened_ms"]) / HOUR_MS
-        if t["left"] <= 1e-9 or age_h >= HOLD_H or force:
+        if (t.get("noprog_rule") and NOPROG_H <= age_h < HOLD_H and not t["legs"][0]["hit"] and not t.get("noprog_ok")
+                and t["left"] > 1e-9 and not force):
+            if t["hi"] < t["entry"] * (1 + NOPROG_PEAK):
+                t["noprog"] = f"no progress: never +{NOPROG_PEAK:.0%} in {NOPROG_H}h (peak {t['hi'] / t['entry'] - 1:+.0%})"
+            else:
+                t["noprog_ok"] = True
+        if t["left"] <= 1e-9 or age_h >= HOLD_H or force or t.get("noprog"):
             t["realised"] += t["left"] * t["notional"] * (t["last"] / t["entry"] - 1)
             reason = ("stop at entry after +30%" if t.get("stopped") else "take-profits" if t["left"] <= 1e-9
-                      else ("manual" if force and age_h < HOLD_H else "72h"))
+                      else ("manual" if force and age_h < HOLD_H else t.get("noprog") or "72h"))
             fees = 2 * PAPER_FEE * t["notional"]
             self._record(st, sym, t, now, reason, t["last"], t["realised"], -fees, t["funding"])
 
@@ -546,7 +621,18 @@ class Trader:
                 self.notify(f"🛑 wake LIVE {sym}: rest sold at the entry stop @ {stp['px']:.6g}")
             elif (r or {}).get("status") not in ("NEW", "PARTIALLY_FILLED") and amt:
                 stp["oid"] = None                        # cancelled/expired while still holding: re-place
-        if amt is not None and amt != 0 and not force and (now - t["opened_ms"]) / HOUR_MS < HOLD_H:
+        age_h = (now - t["opened_ms"]) / HOUR_MS
+        if sym in prem:
+            t["hi"] = max(t.get("hi") or t["entry"], prem[sym][0])
+        if (amt and t.get("noprog_rule") and NOPROG_H <= age_h < HOLD_H and not t["legs"][0]["filled"]
+                and not t.get("noprog_ok")
+                and not t.get("noprog") and not force):
+            peak = self._peak(sym, t, now)
+            if peak < t["entry"] * (1 + NOPROG_PEAK):
+                t["noprog"] = f"no progress: never +{NOPROG_PEAK:.0%} in {NOPROG_H}h (peak {peak / t['entry'] - 1:+.0%})"
+            else:
+                t["noprog_ok"] = True
+        if amt is not None and amt != 0 and not force and age_h < HOLD_H and not t.get("noprog"):
             self._refresh_costs(sym, t, now)
             if any(not lg["filled"] and not lg["oid"] for lg in t["legs"]):
                 self._place_legs(sym, t)
@@ -561,7 +647,9 @@ class Trader:
             r = self.ax.order(symbol=sym, side="SELL", type="MARKET", quantity=format(abs(amt), "f"),
                               reduceOnly="true")
             t.update(status="closing", closing_ms=now, exit_px=float(r.get("avgPrice") or 0),
-                     reason="manual" if force and (now - t["opened_ms"]) / HOUR_MS < HOLD_H else "72h")
+                     reason="manual" if force and age_h < HOLD_H else t.get("noprog") or "72h")
+            if t.get("noprog"):
+                self.notify(f"⏹ wake LIVE {sym}: {t['noprog']} — sold at market")
             return
         # flat on the venue: take-profits done, the 72h sell landed, or it was liquidated / closed by hand
         if amt is None:
@@ -661,9 +749,10 @@ def report(datadir):
     cfg = load_settings(datadir)
     st = _read_json(Path(datadir) / "wake_live.json", {})
     now = time.time() * 1000
-    lines = [f"<b>Wake live</b> — liquid wake-watch signals on Aster: half off +30% (then stop at entry), rest +100%, else 72h",
+    lines = [f"<b>Wake live</b> — liquid wake-watch signals on Aster: half off +30% (then stop at entry), rest +100%; out at 24h if never +10%, else 72h",
              f"entries {'ON' if cfg['enabled'] else 'OFF'} · new trades <b>{cfg['mode'].upper()}</b> · "
-             f"${float(cfg['size']):.0f} at {int(cfg['lev'])}x isolated · max {int(cfg['max_open'])} open · "
+             f"${float(cfg['size']):.0f} at {int(cfg['lev'])}x isolated"
+             + (f" (x0.5/1/1.5 by volatility)" if cfg.get("vol_sizing", True) else "") + f" · max {int(cfg['max_open'])} open · "
              f"brake -${float(cfg['halt_loss']):.0f}" + (f" · <b>BRAKE ON since {st['halted']}</b>" if st.get("halted") else "")]
     trades = (st.get("trades") or {})
     tot = {"live": [0.0, 0.0, 0, 0.0, 0.0], "paper": [0.0, 0.0, 0, 0.0, 0.0]}
@@ -702,7 +791,7 @@ def report(datadir):
 
 
 WL_HELP = ("/wl — status · /wl on|off — entries · /wl paper|live — mode for NEW trades · /wl size 100 · "
-           "/wl lev 2 · /wl max 10 · /wl brake 250 · /wl close SYM · /wl closeall · /wl resume")
+           "/wl lev 2 · /wl max 10 · /wl brake 250 · /wl volsize on|off · /wl close SYM · /wl closeall · /wl resume")
 
 
 def command(datadir, args):
@@ -730,6 +819,10 @@ def command(datadir, args):
             return f"{a} must be between {lo} and {hi}"
         save_settings(datadir, **{key: v})
         return f"wake live {a} set to {v} (new trades)"
+    if a == "volsize" and len(args) > 1 and args[1] in ("on", "off"):
+        save_settings(datadir, vol_sizing=args[1] == "on")
+        return (f"volatility sizing {args[1].upper()} (new trades): "
+                + ("0.5x / 1x / 1.5x of size by the coin's 24h range" if args[1] == "on" else "every trade at size"))
     if a == "close" and len(args) > 1:
         sym = args[1].upper()
         sym = sym if sym.endswith("USDT") else sym + "USDT"
