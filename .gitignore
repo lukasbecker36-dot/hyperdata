@@ -13,3 +13,4 @@ paper_provision*/
 live_15m*/
 *.out
 *.err
+candle_cache/

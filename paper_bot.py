@@ -74,6 +74,53 @@ RV_FALLBACK   = {"5m": 0.00256, "15m": 0.00514}
 INTERVAL_MIN  = {"5m": 5, "15m": 15}
 POLL_OFFSET_S = 15           # seconds after bar close to poll (let candle settle)
 
+# Shared candle cache. Six bots on this host (paper arms + the live ATS bot) wake at the same
+# bar close and ask HL for the same 15m candles of the same coins -- ~600 identical requests per
+# bar that rate-limit the shared IP. The first bot to need a coin after a bar close fetches it and
+# writes it here; the others read it. A cached copy is only served if it was fetched at least
+# CANDLE_SETTLE_MS after the latest bar close (so the closed bars are final) and reaches back to
+# the requested start; it is sliced to that start, so callers see what HL would have returned.
+CANDLE_CACHE_DIR = os.environ.get("CANDLE_CACHE_DIR",
+                                  os.path.join(os.path.dirname(os.path.abspath(__file__)), "candle_cache"))
+CANDLE_SETTLE_MS = POLL_OFFSET_S * 1000
+try:
+    import fcntl                         # per-coin lock: concurrent bots wait for one fetch
+except ImportError:                      # (Windows dev box: no lock, cache still works)
+    fcntl = None
+
+
+def cached_candles(coin, interval, bar_ms, start, end, fetch, now=None):
+    """Candles for coin/interval from `start`, via the shared cache. `fetch(start, end)` hits HL."""
+    now = now_ms() if now is None else now
+    last_close = (now // bar_ms) * bar_ms
+    d = os.path.join(CANDLE_CACHE_DIR, interval)
+    os.makedirs(d, exist_ok=True)
+    safe = "".join(ch if ch.isalnum() else "_" for ch in coin)
+    path = os.path.join(d, safe + ".json")
+    lock = open(path + ".lock", "a")
+    try:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            with open(path) as f:
+                c = json.load(f)
+            if c["fetched_ms"] >= last_close + CANDLE_SETTLE_MS and c["start"] <= start:
+                return [x for x in c["candles"] if x["T"] >= start]    # bars from the one holding start
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        got = fetch(start, end) or []
+        fetched = now_ms()
+        if fetched >= last_close + CANDLE_SETTLE_MS:      # too soon after the close: don't share it
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w") as f:
+                json.dump({"fetched_ms": fetched, "start": start, "candles": got}, f)
+            os.replace(tmp, path)
+        return got
+    finally:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
 
 def hl_post(body, tries=8):
     """POST to /info, retrying. HTTP 429 gets exponential backoff (capped 30s).
@@ -236,9 +283,11 @@ class Bot:
 
     def candles(self, coin, lookback_bars):
         start = now_ms() - int(lookback_bars * self.bar_ms)
-        d = hl_post({"type": "candleSnapshot",
-                     "req": {"coin": coin, "interval": self.interval, "startTime": start, "endTime": now_ms()}})
-        return d or []
+
+        def fetch(s, e):
+            return hl_post({"type": "candleSnapshot",
+                            "req": {"coin": coin, "interval": self.interval, "startTime": s, "endTime": e}})
+        return cached_candles(coin, self.interval, self.bar_ms, start, now_ms(), fetch)
 
     def best_bid_ask(self, coin):
         b = hl_post({"type": "l2Book", "coin": coin})
