@@ -21,7 +21,10 @@ filled its +30% half) is sold at market. +$650 vs +$506, max drawdown -$53 vs -$
 Size by volatility: the coin's mean hourly high/low range over the last 24h, against the past signals'
 (backtest seed + every live entry): low third 0.5x, middle 1x, high third 1.5x of `size` (+$667 vs +$506
 on the same 75; the quietest third lost money, 24% winners). /wl settings: vol_sizing on|off.
-Both apply to trades opened after 7 Dec 2026 only. Aster rejects LIMIT sells more than
+Both apply to trades opened after 7 Dec 2026 only.
+Protective stop (trades opened from 11 Dec 2026): a STOP_MARKET from entry at the highest of -30%, 5% above
+liquidation, entry once the +30% half has sold, and 35% under the highest mark; only ever raised. Before it
+the 2x liquidation (~-47%) was the stop: 3 live liquidations at -$47 each (see LOSS_STOP). Aster rejects LIMIT sells more than
 10% above the mark (PERCENT_PRICE), so the take-profits are trigger orders resting on Aster;
 they fire even while this service is down.
 
@@ -67,6 +70,15 @@ PAPER_FEE = 0.0004                      # Aster taker, per side (paper P&L)
 LOOP_S = 30
 COSTS_S = 600                           # open live trades: funding/fees re-read from Aster this often
 NOPROG_H, NOPROG_PEAK = 24, 0.10         # out at 24h if it never traded +10% above entry (before the +30% half)
+# Protective stop (trades opened from 11 Dec 2026): one STOP_MARKET (closePosition, on the mark) from entry on,
+# at the highest of: 30% under entry, 5% above the liquidation price, entry once the +30% half has sold, and
+# 35% under the highest mark since entry. Only ever moved up. Backtest 11 Dec, 91 liquid signals: +$525 vs
+# +$482, worst trade -$30 vs -$48, no liquidations; tighter stops/trails, or a trail instead of the +100%
+# take-profit, all did worse (analysis/wake_exit_rules.py).
+LOSS_STOP = 0.30
+TRAIL = 0.35
+LIQ_BUFFER = 0.05
+STOP_MOVE_MIN = 0.01                     # re-place the stop only when it rises by >= 1% of entry
 SIZE_TIERS = (0.5, 1.0, 1.5)             # x size, by the coin's 24h mean hourly high/low range: low/mid/high third
 # the range of the 75 backtest signals (28 Oct - 5 Dec 2026); live entries are added, cutoffs = its terciles
 RANGE_SEED = (0.0656, 0.0119, 0.0732, 0.1162, 0.0992, 0.0660, 0.0946, 0.0517, 0.0745, 0.0091, 0.0354, 0.1067, 0.0474,
@@ -190,8 +202,16 @@ class Aster:
 
     # account
     def positions(self):
-        return {p["symbol"]: D(p["positionAmt"]) for p in self.req("GET", "/fapi/v3/positionRisk", signed=True)
-                if D(p.get("positionAmt")) != 0}
+        rows = [p for p in self.req("GET", "/fapi/v3/positionRisk", signed=True) if D(p.get("positionAmt")) != 0]
+        self.liq = {p["symbol"]: float(p.get("liquidationPrice") or 0) for p in rows}
+        return {p["symbol"]: D(p["positionAmt"]) for p in rows}
+
+    def force_orders(self, sym, start_ms):
+        """Aster's liquidation orders on this account for sym since start_ms."""
+        return self.req("GET", "/fapi/v3/forceOrders", {"symbol": sym, "startTime": str(int(start_ms))}, signed=True)
+
+    def cancel(self, sym, oid):
+        return self.req("DELETE", "/fapi/v3/order", {"symbol": sym, "orderId": oid}, signed=True)
 
     def available(self):
         for b in self.req("GET", "/fapi/v3/balance", signed=True):
@@ -237,6 +257,18 @@ class Aster:
     def income(self, sym, start_ms, end_ms):
         return self.req("GET", "/fapi/v3/income", {"symbol": sym, "startTime": str(int(start_ms)),
                                                    "endTime": str(int(end_ms)), "limit": "1000"}, signed=True)
+
+
+def stop_level(entry, hi, liq=0.0, half_sold=False):
+    """(price, label) of the protective stop: the highest of the four floors (see LOSS_STOP)."""
+    px, kind = entry * (1 - LOSS_STOP), f"stop -{LOSS_STOP:.0%}"
+    if liq and liq * (1 + LIQ_BUFFER) > px:
+        px, kind = liq * (1 + LIQ_BUFFER), "stop above liquidation"
+    if half_sold and entry * (1 + BE_STOP) > px:
+        px, kind = entry * (1 + BE_STOP), "stop at entry after +30%"
+    if hi * (1 - TRAIL) > px:
+        px, kind = hi * (1 - TRAIL), f"trailing stop ({TRAIL:.0%} under the high)"
+    return px, kind
 
 
 def floor_to(x, step):
@@ -456,12 +488,13 @@ class Trader:
         px = prem[sym][0]
         size, why = self._size(st, cfg, sym, now)
         t = {"mode": "paper", "signal_ms": ts, "opened_ms": now, "entry": px, "notional": size, "size_why": why, "noprog_rule": True,
-             "qty": size / px, "left": 1.0, "legs": [{"frac": f, "lv": lv, "hit": False} for f, lv in LEGS],
+             "trail_rule": True, "qty": size / px, "left": 1.0, "legs": [{"frac": f, "lv": lv, "hit": False} for f, lv in LEGS],
              "realised": 0.0, "funding": 0.0, "next_fund": prem[sym][2], "rate": prem[sym][1], "last": px, "hi": px}
         st["trades"][sym] = t
         self.notify(f"📝 wake paper BUY {sym} ${t['notional']:.0f} @ {px:.6g}" + (f" ({why})" if why else "")
                     + f" · half off +30% @ {px * 1.3:.6g}, rest +100% @ {px * 2:.6g}, "
-                    f"out at {NOPROG_H}h if never +{NOPROG_PEAK:.0%}, else 72h")
+                    f"out at {NOPROG_H}h if never +{NOPROG_PEAK:.0%}, else 72h · stop {px * (1 - LOSS_STOP):.6g} (-{LOSS_STOP:.0%}), "
+                    f"trailing {TRAIL:.0%} under the high")
 
     def _open_live(self, st, cfg, sym, ts, mark, now):
         tick, step, min_not = self.ax.specs()[sym]
@@ -480,7 +513,7 @@ class Trader:
         cid = f"wk-{sym}-{ts // 1000}"[:36]
         st["trades"][sym] = {"mode": "live", "status": "opening", "cid": cid, "signal_ms": ts, "opened_ms": now,
                              "lev": lev, "notional": size, "trigger": cfg["trigger"], "size_why": why,
-                             "noprog_rule": True}
+                             "noprog_rule": True, "trail_rule": True}
         self.save(st)                                   # a crash from here on is recovered by client id
         try:
             r = self.ax.order(symbol=sym, side="BUY", type="MARKET", quantity=format(qty, "f"), newClientOrderId=cid)
@@ -507,10 +540,14 @@ class Trader:
                  legs=[{"frac": f, "lv": lv, "oid": None, "filled": False} for f, lv in LEGS])
         self._place_legs(sym, t)
         t["hi"] = px
+        if t.get("trail_rule"):
+            self._trail_stop(sym, t, qty)
         self.notify(f"🟢 <b>wake LIVE BUY {sym}</b> {t['qty']} @ {px:.6g} (${t['notional']:.0f}, {t['lev']}x isolated"
                     + (f"; {t['size_why']}" if t.get("size_why") else "") + ")\n"
                     f"  take-profits: half @ {px * 1.3:.6g} (+30%), rest @ {px * 2:.6g} (+100%) · "
-                    f"out at {NOPROG_H}h if it never trades {px * (1 + NOPROG_PEAK):.6g} (+{NOPROG_PEAK:.0%}) · out by {time.strftime('%a %H:%M', time.gmtime(t['opened_ms'] / 1000 + HOLD_H * 3600))} UTC")
+                    f"out at {NOPROG_H}h if it never trades {px * (1 + NOPROG_PEAK):.6g} (+{NOPROG_PEAK:.0%}) · "
+                    + (f"stop {px * (1 - LOSS_STOP):.6g} (-{LOSS_STOP:.0%}), trailing {TRAIL:.0%} under the high · "
+                       if t.get("trail_rule") else "") + f"out by {time.strftime('%a %H:%M', time.gmtime(t['opened_ms'] / 1000 + HOLD_H * 3600))} UTC")
 
     def _place_legs(self, sym, t):
         tick, step, _ = self.ax.specs()[sym]
@@ -558,15 +595,63 @@ class Trader:
                 self.warn_once(f"stop{sym}{t['opened_ms']}", f"⚠️ wake live {sym}: could not place the entry stop "
                                f"({e}) — retrying every pass")
 
+    def _trail_stop(self, sym, t, amt):
+        """Keep the protective stop (trail_rule trades) at stop_level(): placed at entry, only ever moved up,
+        and only re-placed when it rises by STOP_MOVE_MIN of entry. Aster allows one closePosition stop, so a
+        move is cancel-then-place; a failed place leaves oid None and is retried next pass. If the mark is
+        already under the new level (Aster: 'would immediately trigger'), sell the rest at market."""
+        tick, _, _ = self.ax.specs()[sym]
+        liq = (getattr(self.ax, "liq", None) or {}).get(sym, 0.0)
+        want, kind = stop_level(t["entry"], t.get("hi") or t["entry"], liq, t["legs"][0]["filled"])
+        want = floor_to(want, tick)
+        stp = t.get("stop") or {}
+        if stp.get("oid") and float(want) < stp.get("px", 0.0) + STOP_MOVE_MIN * t["entry"]:
+            return
+        old = stp.get("oid")
+        if old:
+            try:
+                self.ax.cancel(sym, old)
+            except AsterError:
+                r = self.ax.get_order(sym, oid=old)
+                if (r or {}).get("status") in ("NEW", "PARTIALLY_FILLED", "FILLED"):
+                    return                               # still live (retry next pass) or just filled (seen next pass)
+        try:
+            r = self.ax.order(symbol=sym, side="SELL", type="STOP_MARKET", stopPrice=format(want, "f"),
+                              closePosition="true", workingType=t.get("trigger", "MARK_PRICE"))
+        except AsterError as e:
+            t["stop"] = {"oid": None, "px": 0.0, "kind": kind, "filled": False}
+            if str(e.code) == "-2021":                   # the mark is already below it: sell the rest now
+                self.ax.cancel_all(sym)
+                self.ax.order(symbol=sym, side="SELL", type="MARKET", quantity=format(abs(amt), "f"),
+                              reduceOnly="true")
+                t.update(status="closing", closing_ms=self.now_ms(), reason=kind)
+                self.notify(f"🛑 wake LIVE {sym}: already under the {kind} ({want}) — sold the rest at market")
+            else:
+                self.warn_once(f"trail{sym}{t['opened_ms']}{want}", f"⚠️ wake live {sym}: could not place the "
+                               f"stop at {want} ({e}) — retrying every pass")
+            return
+        t["stop"] = {"oid": str(r["orderId"]), "px": float(want), "kind": kind, "filled": False}
+        if old and kind != stp.get("kind"):
+            self.notify(f"🔒 wake LIVE {sym}: stop raised to {want} ({kind})"
+                        + (" — the +30% half sold" if kind.startswith("stop at entry") else ""))
+
     # ---- managing open trades
     def _paper(self, st, sym, t, prem, now, force):
         if sym in prem:
             px, rate, nxt = prem[sym]
             if t["next_fund"] and nxt > t["next_fund"]:          # a funding print passed: the long pays
                 t["funding"] -= t["left"] * t["notional"] * t["rate"]
+            prev_hi = t["hi"]
             t.update(last=px, hi=max(t["hi"], px), rate=rate, next_fund=nxt)
             stop = t["entry"] * (1 + BE_STOP)
-            if t.get("stop_armed") and t["left"] > 1e-9 and px <= stop:
+            if t.get("trail_rule") and t["left"] > 1e-9:
+                floor, kind = stop_level(t["entry"], prev_hi, 0.0, t["legs"][0]["hit"])
+                if px <= floor:
+                    t["realised"] += t["left"] * t["notional"] * (px / t["entry"] - 1)
+                    t["left"] = 0.0
+                    t["stopped"] = kind
+                    self.notify(f"🛑 wake paper {sym}: sold at the {kind} ({floor:.6g})")
+            elif t.get("stop_armed") and t["left"] > 1e-9 and px <= stop:
                 t["realised"] += t["left"] * t["notional"] * (px / t["entry"] - 1)
                 t["left"] = 0.0
                 t["stopped"] = True
@@ -588,7 +673,9 @@ class Trader:
                 t["noprog_ok"] = True
         if t["left"] <= 1e-9 or age_h >= HOLD_H or force or t.get("noprog"):
             t["realised"] += t["left"] * t["notional"] * (t["last"] / t["entry"] - 1)
-            reason = ("stop at entry after +30%" if t.get("stopped") else "take-profits" if t["left"] <= 1e-9
+            stopped = t.get("stopped")
+            reason = ((stopped if isinstance(stopped, str) else "stop at entry after +30%") if stopped
+                      else "take-profits" if t["left"] <= 1e-9
                       else ("manual" if force and age_h < HOLD_H else t.get("noprog") or "72h"))
             fees = 2 * PAPER_FEE * t["notional"]
             self._record(st, sym, t, now, reason, t["last"], t["realised"], -fees, t["funding"])
@@ -617,8 +704,8 @@ class Trader:
             r = self.ax.get_order(sym, oid=stp["oid"])
             if (r or {}).get("status") == "FILLED":
                 stp.update(filled=True, px=float(r.get("avgPrice") or 0))
-                t["reason"] = "stop at entry after +30%"
-                self.notify(f"🛑 wake LIVE {sym}: rest sold at the entry stop @ {stp['px']:.6g}")
+                t["reason"] = stp.get("kind") or "stop at entry after +30%"
+                self.notify(f"🛑 wake LIVE {sym}: sold at the {t['reason']} @ {stp['px']:.6g}")
             elif (r or {}).get("status") not in ("NEW", "PARTIALLY_FILLED") and amt:
                 stp["oid"] = None                        # cancelled/expired while still holding: re-place
         age_h = (now - t["opened_ms"]) / HOUR_MS
@@ -636,7 +723,9 @@ class Trader:
             self._refresh_costs(sym, t, now)
             if any(not lg["filled"] and not lg["oid"] for lg in t["legs"]):
                 self._place_legs(sym, t)
-            if t["legs"][0]["filled"] and not (t.get("stop") or {}).get("oid"):
+            if t.get("trail_rule"):
+                self._trail_stop(sym, t, amt)
+            elif t["legs"][0]["filled"] and not (t.get("stop") or {}).get("oid"):
                 self._place_stop(sym, t, amt)
             return
         if t.get("status") == "closing" and amt:
@@ -656,7 +745,7 @@ class Trader:
             return
         self.ax.cancel_all(sym)
         if "reason" not in t:
-            t["reason"] = "take-profits" if all(lg["filled"] for lg in t["legs"]) else "closed on Aster (liquidated or by hand)"
+            t["reason"] = "take-profits" if all(lg["filled"] for lg in t["legs"]) else self._closed_elsewhere(sym, t)
         inc = self.ax.income(sym, t["opened_ms"] - 60_000, now + 60_000)
         by = {}
         for x in inc:
@@ -668,6 +757,16 @@ class Trader:
         exit_px = t.get("exit_px") or next((lg.get("px") for lg in reversed(t["legs"]) if lg.get("px")), None) \
             or (prem.get(sym, (0,))[0])
         self._record(st, sym, t, now, t["reason"], exit_px, price, fees, funding)
+
+    def _closed_elsewhere(self, sym, t):
+        """Flat on Aster without this trader's exits: Aster's liquidation orders tell a liquidation from a
+        close by hand (Aster web/app)."""
+        try:
+            liq = self.ax.force_orders(sym, t["opened_ms"])
+        except Exception as e:                           # labelling only
+            log.warning(f"{sym} forceOrders failed: {e}")
+            return "closed on Aster (liquidated or by hand)"
+        return "liquidated" if liq else "closed by hand on Aster"
 
     def _refresh_costs(self, sym, t, now):
         """Funding and commission paid so far on an open live trade (Aster income history), for /wl."""
@@ -749,7 +848,7 @@ def report(datadir):
     cfg = load_settings(datadir)
     st = _read_json(Path(datadir) / "wake_live.json", {})
     now = time.time() * 1000
-    lines = [f"<b>Wake live</b> — liquid wake-watch signals on Aster: half off +30% (then stop at entry), rest +100%; out at 24h if never +10%, else 72h",
+    lines = [f"<b>Wake live</b> — liquid wake-watch signals on Aster: half off +30% (then stop at entry), rest +100%; out at 24h if never +10%, else 72h; stop -30%, trailing 35% under the high",
              f"entries {'ON' if cfg['enabled'] else 'OFF'} · new trades <b>{cfg['mode'].upper()}</b> · "
              f"${float(cfg['size']):.0f} at {int(cfg['lev'])}x isolated"
              + (f" (x0.5/1/1.5 by volatility)" if cfg.get("vol_sizing", True) else "") + f" · max {int(cfg['max_open'])} open · "
@@ -775,7 +874,8 @@ def report(datadir):
         lines.append(f"• {sym} [{t['mode']}] {(now - t['opened_ms']) / HOUR_MS:.0f}h in, {e:.6g} → {last:.6g} "
                      f"({last / e - 1:+.0%}) · uPnL <b>${upnl:+.2f}</b>"
                      + (f" · took {', '.join(hit)} (${banked:+.2f} banked)" if hit else "")
-                     + (" · stop at entry" if (t.get("stop") or {}).get("oid") or t.get("stop_armed") else "")
+                     + (f" · stop {t['stop']['px']:.6g} ({t['stop'].get('kind')})" if t.get("trail_rule") and (t.get("stop") or {}).get("oid")
+                        else " · stop at entry" if (t.get("stop") or {}).get("oid") or t.get("stop_armed") else "")
                      + f" · funding ${fund:+.2f}, fees ${fees:+.2f} → net <b>${net:+.2f}</b>")
     if not trades:
         lines.append("no open trades")

@@ -31,6 +31,7 @@ class FakeAster:
         self.n = 0
         self.calls = []
         self.fail_next_order = None
+        self.liq = {}
 
     def specs(self):
         return {s: (Decimal("0.0001"), Decimal("0.1"), Decimal("5")) for s in self.marks}
@@ -75,6 +76,16 @@ class FakeAster:
         if oid:
             return self.orders.get(oid)
         return next((o for o in self.orders.values() if o.get("clientOrderId") == cid), None)
+
+    def cancel(self, sym, oid):
+        self.calls.append(("cancel", oid))
+        o = self.orders[oid]
+        if o["status"] != "NEW":
+            raise wl.AsterError("Unknown order sent.", code=-2011)
+        o["status"] = "CANCELED"
+
+    def force_orders(self, sym, start_ms):
+        return getattr(self, "liquidations", {}).get(sym, [])
 
     def cancel_all(self, sym):
         for o in self.orders.values():
@@ -242,11 +253,12 @@ def test_live_liquidation_and_brake(setup):
     signal("AAAUSDT", 1.0)
     tr.step()
     ax.pos["AAAUSDT"] = Decimal(0)                     # liquidated on the venue
+    ax.liquidations = {"AAAUSDT": [{"type": "LIQUIDATION", "clientOrderId": "autoclose-1"}]}
     ax.income_rows = [{"incomeType": "REALIZED_PNL", "income": "-48"}, {"incomeType": "INSURANCE_CLEAR", "income": "-2"}]
     clock.ms += H
     tr.step()
     r = wl.closed_trades(tr.dir)[0]
-    assert r["reason"].startswith("closed on Aster") and float(r["net"]) == -50
+    assert r["reason"] == "liquidated" and float(r["net"]) == -50
     assert tr.load()["halted"]
     signal("BBBUSDT", 1.0)
     tr.step()
@@ -357,12 +369,20 @@ def test_report_includes_funding_and_fees_on_open_live_trades(setup):
 
 
 
-def test_live_stop_moves_to_entry_after_the_first_take_profit(setup):
+def test_legacy_trade_stop_moves_to_entry_after_the_first_take_profit(setup):
+    """Trades opened before the trailing stop (no trail_rule) keep the old rule: no stop until the +30% half."""
     tr, ax, clock, msgs, signal = setup
     tr.step()
     wl.save_settings(tr.dir, mode="live")
     signal("AAAUSDT", 2.0)
+    real_trail = tr._trail_stop
+    tr._trail_stop = lambda *a: None
     tr.step()
+    tr._trail_stop = real_trail
+    st = tr.load()
+    st["trades"]["AAAUSDT"].pop("trail_rule")
+    tr.save(st)
+    assert not [o for o in ax.orders.values() if o["type"] == "STOP_MARKET"]
     ax.tick("AAAUSDT", 2.7)                     # +30% half fills
     clock.ms += H
     tr.step()
@@ -386,7 +406,13 @@ def test_live_stop_below_the_mark_sells_the_rest_at_market(setup):
     tr.step()
     wl.save_settings(tr.dir, mode="live")
     signal("AAAUSDT", 2.0)
+    real_trail = tr._trail_stop
+    tr._trail_stop = lambda *a: None
     tr.step()
+    tr._trail_stop = real_trail
+    st = tr.load()
+    st["trades"]["AAAUSDT"].pop("trail_rule")
+    tr.save(st)
     ax.tick("AAAUSDT", 2.7)
     ax.marks["AAAUSDT"] = 1.9                   # already back under entry when the fill is seen
     real = ax.order
@@ -472,3 +498,98 @@ def test_paper_no_progress_exit_at_24h(setup):
     tr.step()
     r = wl.closed_trades(tr.dir)[0]
     assert r["reason"].startswith("no progress") and float(r["price_pnl"]) == pytest.approx(-5.0)
+
+
+def _live_stops(ax):
+    return [o for o in ax.orders.values() if o["type"] == "STOP_MARKET" and o["status"] == "NEW"]
+
+
+def _stop_pxs(ax):
+    return [float(o["stopPrice"]) for o in _live_stops(ax)]
+
+
+def test_stop_level_takes_the_highest_floor():
+    assert wl.stop_level(1.0, 1.0) == (pytest.approx(0.70), "stop -30%")
+    assert wl.stop_level(1.0, 1.0, liq=0.72)[1] == "stop above liquidation"
+    assert wl.stop_level(1.0, 1.0, liq=0.72)[0] == pytest.approx(0.756)
+    assert wl.stop_level(1.0, 1.2)[0] == pytest.approx(0.78) and wl.stop_level(1.0, 1.2)[1].startswith("trailing")
+    assert wl.stop_level(1.0, 1.3, half_sold=True) == (pytest.approx(1.0), "stop at entry after +30%")
+    assert wl.stop_level(1.0, 1.8, half_sold=True)[0] == pytest.approx(1.17)        # trail passes entry above +54%
+
+
+def test_live_stop_placed_at_entry_and_trails_up_never_down(setup):
+    tr, ax, clock, msgs, signal = setup
+    tr.step()
+    wl.save_settings(tr.dir, mode="live")
+    signal("AAAUSDT", 2.0)
+    tr.step()
+    s = _live_stops(ax)
+    assert len(s) == 1 and float(s[0]["stopPrice"]) == 1.4 and s[0]["closePosition"] == "true"   # -30%
+    assert any("stop 1.4 (-30%)" in m for m in msgs)
+    ax.marks["AAAUSDT"] = 2.15                   # 35% under 2.15 = 1.3975: below the -30% stop, no move
+    clock.ms += 60_000
+    tr.step()
+    assert _stop_pxs(ax) == [1.4]
+    ax.marks["AAAUSDT"] = 2.5                    # 35% under 2.5 = 1.625
+    clock.ms += 60_000
+    tr.step()
+    assert _stop_pxs(ax) == [1.625]
+    assert any("stop raised to 1.625 (trailing stop" in m for m in msgs)
+    ax.marks["AAAUSDT"] = 2.1                    # falls back: the stop stays
+    clock.ms += 60_000
+    tr.step()
+    assert _stop_pxs(ax) == [1.625]
+    assert "stop 1.625 (trailing stop" in wl.report(tr.dir)
+    ax.tick("AAAUSDT", 1.6)                      # through it: Aster sells everything
+    ax.income_rows = [{"incomeType": "REALIZED_PNL", "income": "-18.75"}]
+    clock.ms += 60_000
+    tr.step()
+    tr.step()
+    r = wl.closed_trades(tr.dir)[0]
+    assert r["reason"].startswith("trailing stop") and float(r["net"]) == pytest.approx(-18.75)
+    assert all(o["status"] != "NEW" for o in ax.orders.values())
+
+
+def test_live_stop_respects_liquidation_and_moves_to_entry_after_half(setup):
+    tr, ax, clock, msgs, signal = setup
+    tr.step()
+    wl.save_settings(tr.dir, mode="live")
+    signal("AAAUSDT", 2.0)
+    tr.step()
+    ax.liq = {"AAAUSDT": 1.5}                    # a coin with a high maintenance margin
+    clock.ms += 60_000
+    tr.step()
+    assert _stop_pxs(ax) == [1.575]
+    ax.tick("AAAUSDT", 2.7)                      # +30% half fills
+    clock.ms += 60_000
+    tr.step()
+    tr.step()
+    assert _stop_pxs(ax) == [2.0]
+    assert any("stop raised to 2" in m and "(stop at entry after +30%)" in m for m in msgs)
+
+
+def test_live_manual_close_is_labelled(setup):
+    tr, ax, clock, msgs, signal = setup
+    tr.step()
+    wl.save_settings(tr.dir, mode="live")
+    signal("AAAUSDT", 1.0)
+    tr.step()
+    ax.pos["AAAUSDT"] = Decimal(0)               # sold in the Aster app
+    clock.ms += H
+    tr.step()
+    assert wl.closed_trades(tr.dir)[0]["reason"] == "closed by hand on Aster"
+
+
+def test_paper_trailing_stop(setup):
+    tr, ax, clock, msgs, signal = setup
+    tr.step()
+    signal("PPPUSDT", 1.0)
+    tr.step()
+    ax.marks["PPPUSDT"] = 1.25
+    clock.ms += H
+    tr.step()
+    ax.marks["PPPUSDT"] = 0.80                   # under 35% below 1.25 = 0.8125
+    clock.ms += H
+    tr.step()
+    r = wl.closed_trades(tr.dir)[0]
+    assert r["reason"].startswith("trailing stop") and float(r["price_pnl"]) == pytest.approx(-20.0)
