@@ -874,7 +874,7 @@ def report(datadir):
         lines.append(f"• {sym} [{t['mode']}] {(now - t['opened_ms']) / HOUR_MS:.0f}h in, {e:.6g} → {last:.6g} "
                      f"({last / e - 1:+.0%}) · uPnL <b>${upnl:+.2f}</b>"
                      + (f" · took {', '.join(hit)} (${banked:+.2f} banked)" if hit else "")
-                     + (f" · stop {t['stop']['px']:.6g} ({t['stop'].get('kind')})" if t.get("trail_rule") and (t.get("stop") or {}).get("oid")
+                     + (f" · stop {t['stop']['px']:.6g} ({t['stop'].get('kind') or 'stop at entry after +30%'})" if t.get("trail_rule") and (t.get("stop") or {}).get("oid")
                         else " · stop at entry" if (t.get("stop") or {}).get("oid") or t.get("stop_armed") else "")
                      + f" · funding ${fund:+.2f}, fees ${fees:+.2f} → net <b>${net:+.2f}</b>")
     if not trades:
