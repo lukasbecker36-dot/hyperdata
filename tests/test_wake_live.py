@@ -593,3 +593,16 @@ def test_paper_trailing_stop(setup):
     tr.step()
     r = wl.closed_trades(tr.dir)[0]
     assert r["reason"].startswith("trailing stop") and float(r["price_pnl"]) == pytest.approx(-20.0)
+
+
+def test_live_drawdown_from_peak_and_resume(tmp_path):
+    import csv as _csv
+    rows = [("live", 1000, 100), ("paper", 1500, -500), ("live", 2000, -60), ("live", 3000, -30)]
+    with open(tmp_path / "wake_live_trades.csv", "w", newline="") as f:
+        w = _csv.DictWriter(f, fieldnames=["mode", "closed_ms", "net"])
+        w.writeheader()
+        for m, t, n in rows:
+            w.writerow({"mode": m, "closed_ms": t, "net": n})
+    assert wl.live_drawdown(tmp_path) == (10.0, 100.0)            # 90 below the +100 peak; paper ignored
+    assert wl.live_drawdown(tmp_path, from_ms=2500) == (10.0, 40.0)  # resumed at net +40: fresh peak
+    assert wl.live_drawdown(tmp_path, from_ms=9999) == (10.0, 10.0)  # resumed after the last close

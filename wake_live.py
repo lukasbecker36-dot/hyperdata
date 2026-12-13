@@ -35,7 +35,8 @@ same coin would net against its hedge. A coin that already has a position this t
 is never traded.
 
 Control: /wl in @Hyperfadebot (telegram_monitor.py) writes settings.json and request files here.
-Brake: once realised LIVE net reaches -halt_loss, new live entries stop until /wl resume.
+Brake: once realised LIVE net falls halt_loss below its peak, new live entries stop until /wl resume
+(which starts a fresh peak from the net at that moment).
 
   python3 wake_live.py --datadir ./wakelive               # run
   python3 wake_live.py --datadir ./wakelive --probe       # check keys, balance, positions; no orders
@@ -312,6 +313,21 @@ def add_request(datadir, action, sym=None):
     _write_json(d / f"{time.time_ns()}.json", {"action": action, "sym": sym})
 
 
+def live_drawdown(datadir, from_ms=0):
+    """(net, peak) of closed LIVE trades in close order. The peak only counts closes at or after from_ms
+    (set by /wl resume), starting from the net at that moment; before any resume it starts at 0."""
+    rows = sorted((r for r in closed_trades(datadir) if r["mode"] == "live"), key=lambda r: int(r["closed_ms"] or 0))
+    net = 0.0
+    peak = None
+    for r in rows:
+        if peak is None and int(r["closed_ms"] or 0) >= from_ms:
+            peak = net
+        net += float(r["net"])
+        if peak is not None:
+            peak = max(peak, net)
+    return net, (net if peak is None else peak)
+
+
 def closed_trades(datadir):
     try:
         with open(Path(datadir) / "wake_live_trades.csv", newline="") as f:
@@ -367,6 +383,7 @@ class Trader:
         for r in requests_:
             if r.get("action") == "resume":
                 st["halted"] = None
+                st["brake_from_ms"] = now
                 self.notify("▶️ wake live: brake cleared, live entries re-enabled")
         prem = self.ax.premium()
         live = {s: t for s, t in st["trades"].items() if t["mode"] == "live"}
@@ -802,10 +819,11 @@ class Trader:
                     f"{totals_line(self.dir, t['mode'])}")
         if t["mode"] == "live" and not st["halted"]:
             cfg = load_settings(self.dir)
-            tot = sum(float(r["net"]) for r in closed_trades(self.dir) if r["mode"] == "live")
-            if tot <= -float(cfg["halt_loss"]):
+            tot, peak = live_drawdown(self.dir, st.get("brake_from_ms", 0))
+            if tot - peak <= -float(cfg["halt_loss"]):
                 st["halted"] = time.strftime("%d %b %H:%M UTC", time.gmtime(now / 1000))
-                self.notify(f"🛑 wake live brake: live net ${tot:+.0f} reached -${float(cfg['halt_loss']):.0f}. "
+                self.notify(f"🛑 wake live brake: live net ${tot:+.0f} is ${peak - tot:.0f} below its peak ${peak:+.0f} "
+                            f"(brake ${float(cfg['halt_loss']):.0f}). "
                             f"No new live entries; open trades still run their exits. /wl resume to re-enable.")
 
 
@@ -848,11 +866,13 @@ def report(datadir):
     cfg = load_settings(datadir)
     st = _read_json(Path(datadir) / "wake_live.json", {})
     now = time.time() * 1000
+    net, peak = live_drawdown(datadir, st.get("brake_from_ms", 0))
+    dd = peak - net
     lines = [f"<b>Wake live</b> — liquid wake-watch signals on Aster: half off +30% (then stop at entry), rest +100%; out at 24h if never +10%, else 72h; stop -30%, trailing 35% under the high",
              f"entries {'ON' if cfg['enabled'] else 'OFF'} · new trades <b>{cfg['mode'].upper()}</b> · "
              f"${float(cfg['size']):.0f} at {int(cfg['lev'])}x isolated"
              + (f" (x0.5/1/1.5 by volatility)" if cfg.get("vol_sizing", True) else "") + f" · max {int(cfg['max_open'])} open · "
-             f"brake -${float(cfg['halt_loss']):.0f}" + (f" · <b>BRAKE ON since {st['halted']}</b>" if st.get("halted") else "")]
+             f"brake ${float(cfg['halt_loss']):.0f} below peak (now ${dd:.0f} below)" + (f" · <b>BRAKE ON since {st['halted']}</b>" if st.get("halted") else "")]
     trades = (st.get("trades") or {})
     tot = {"live": [0.0, 0.0, 0, 0.0, 0.0], "paper": [0.0, 0.0, 0, 0.0, 0.0]}
     for sym, t in sorted(trades.items(), key=lambda kv: kv[1]["opened_ms"]):
