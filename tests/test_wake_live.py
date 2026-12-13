@@ -452,10 +452,11 @@ def test_size_follows_the_coins_24h_range(setup):
         signal(s, 1.0)
     tr.step()
     t = tr.load()["trades"]
-    assert t["HHHUSDT"]["notional"] == pytest.approx(150.0) and t["LLLUSDT"]["notional"] == pytest.approx(50.0)
+    assert t["HHHUSDT"]["notional"] == pytest.approx(150.0) and "LLLUSDT" not in t       # quiet third: skipped
     assert t["MMMUSDT"]["notional"] == pytest.approx(100.0) and t["NNNUSDT"]["notional"] == pytest.approx(100.0)
     assert len(tr.load()["ranges"]) == 3
     assert any("high third, 1.5x" in m for m in msgs)
+    assert any("skipped LLLUSDT" in m and "quietest third" in m for m in msgs)
 
 
 def test_live_no_progress_exit_at_24h(setup):

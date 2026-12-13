@@ -19,8 +19,9 @@ No-progress exit (7 Dec, 75 signals): a trade that hasn't traded +10% above entr
 filled its +30% half) is sold at market. +$650 vs +$506, max drawdown -$53 vs -$91; every 12-30h /
 +5-12% variant beat the live rule. Losers almost never got going (median peak +5%).
 Size by volatility: the coin's mean hourly high/low range over the last 24h, against the past signals'
-(backtest seed + every live entry): low third 0.5x, middle 1x, high third 1.5x of `size` (+$667 vs +$506
-on the same 75; the quietest third lost money, 24% winners). /wl settings: vol_sizing on|off.
+(backtest seed + every live entry): low third skipped, middle 1x, high third 1.5x of `size`. The quietest third
+lost money both on the first 75 signals and on 1,027 signals rebuilt from Aster history 2023-26 (-$0.46/trade;
+the high third +$1.76, analysis/wake_history.py). /wl volsize on|off.
 Both apply to trades opened after 7 Dec 2026 only.
 Protective stop (trades opened from 11 Dec 2026): a STOP_MARKET from entry at the highest of -30%, 5% above
 liquidation, entry once the +30% half has sold, and 35% under the highest mark; only ever raised. Before it
@@ -80,7 +81,7 @@ LOSS_STOP = 0.30
 TRAIL = 0.35
 LIQ_BUFFER = 0.05
 STOP_MOVE_MIN = 0.01                     # re-place the stop only when it rises by >= 1% of entry
-SIZE_TIERS = (0.5, 1.0, 1.5)             # x size, by the coin's 24h mean hourly high/low range: low/mid/high third
+SIZE_TIERS = (0.0, 1.0, 1.5)             # x size, by the coin's 24h mean hourly high/low range: low/mid/high third (0 = skip)
 # the range of the 75 backtest signals (28 Oct - 5 Dec 2026); live entries are added, cutoffs = its terciles
 RANGE_SEED = (0.0656, 0.0119, 0.0732, 0.1162, 0.0992, 0.0660, 0.0946, 0.0517, 0.0745, 0.0091, 0.0354, 0.1067, 0.0474,
               0.0327, 0.0589, 0.1456, 0.0307, 0.0679, 0.0230, 0.0245, 0.0235, 0.0201, 0.0294, 0.0280, 0.0149, 0.0246,
@@ -488,6 +489,8 @@ class Trader:
         lo, hi = hist[len(hist) // 3], hist[2 * len(hist) // 3]
         st["ranges"].append(round(rng, 5))
         i = 0 if rng < lo else 1 if rng < hi else 2
+        if not SIZE_TIERS[i]:
+            return 0.0, f"24h range {rng:.1%}/h: quietest third, skipped (that third lost money in backtests)"
         return base * SIZE_TIERS[i], f"24h range {rng:.1%}/h: {('low', 'mid', 'high')[i]} third, {SIZE_TIERS[i]:g}x"
 
     def _peak(self, sym, t, now):
@@ -504,6 +507,9 @@ class Trader:
     def _open_paper(self, st, cfg, sym, ts, prem, now):
         px = prem[sym][0]
         size, why = self._size(st, cfg, sym, now)
+        if size <= 0:
+            self.notify(f"⏭ wake paper skipped {sym}: {why}")
+            return
         t = {"mode": "paper", "signal_ms": ts, "opened_ms": now, "entry": px, "notional": size, "size_why": why, "noprog_rule": True,
              "trail_rule": True, "qty": size / px, "left": 1.0, "legs": [{"frac": f, "lv": lv, "hit": False} for f, lv in LEGS],
              "realised": 0.0, "funding": 0.0, "next_fund": prem[sym][2], "rate": prem[sym][1], "last": px, "hi": px}
@@ -516,6 +522,9 @@ class Trader:
     def _open_live(self, st, cfg, sym, ts, mark, now):
         tick, step, min_not = self.ax.specs()[sym]
         (size, why), lev = self._size(st, cfg, sym, now), int(cfg["lev"])
+        if size <= 0:
+            self.notify(f"⏭ wake live skipped {sym}: {why}")
+            return
         avail = self.ax.available()
         if avail < 1.15 * size / lev:
             self.notify(f"⏭ wake live skipped {sym}: ${avail:.0f} available, needs ${1.15 * size / lev:.0f} "
@@ -871,7 +880,7 @@ def report(datadir):
     lines = [f"<b>Wake live</b> — liquid wake-watch signals on Aster: half off +30% (then stop at entry), rest +100%; out at 24h if never +10%, else 72h; stop -30%, trailing 35% under the high",
              f"entries {'ON' if cfg['enabled'] else 'OFF'} · new trades <b>{cfg['mode'].upper()}</b> · "
              f"${float(cfg['size']):.0f} at {int(cfg['lev'])}x isolated"
-             + (f" (x0.5/1/1.5 by volatility)" if cfg.get("vol_sizing", True) else "") + f" · max {int(cfg['max_open'])} open · "
+             + (f" (by volatility: quiet third skipped, x1, x1.5)" if cfg.get("vol_sizing", True) else "") + f" · max {int(cfg['max_open'])} open · "
              f"brake ${float(cfg['halt_loss']):.0f} below peak (now ${dd:.0f} below)" + (f" · <b>BRAKE ON since {st['halted']}</b>" if st.get("halted") else "")]
     trades = (st.get("trades") or {})
     tot = {"live": [0.0, 0.0, 0, 0.0, 0.0], "paper": [0.0, 0.0, 0, 0.0, 0.0]}
@@ -942,7 +951,7 @@ def command(datadir, args):
     if a == "volsize" and len(args) > 1 and args[1] in ("on", "off"):
         save_settings(datadir, vol_sizing=args[1] == "on")
         return (f"volatility sizing {args[1].upper()} (new trades): "
-                + ("0.5x / 1x / 1.5x of size by the coin's 24h range" if args[1] == "on" else "every trade at size"))
+                + ("by the coin's 24h range: quietest third skipped, middle 1x, top third 1.5x of size" if args[1] == "on" else "every trade at size"))
     if a == "close" and len(args) > 1:
         sym = args[1].upper()
         sym = sym if sym.endswith("USDT") else sym + "USDT"
