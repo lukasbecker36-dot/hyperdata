@@ -104,3 +104,20 @@ def test_only_stock_listings_are_paired(tmp_path, monkeypatch):
                                     else Fake(1.0)(url))
     w.refresh_pairs()
     assert w.pairs == {"SKHX": "SKHYNIXUSDT"}                     # Aster's BBUSDT is a crypto coin
+
+
+def test_quiet_while_hyperaster_trades_the_name(tmp_path, monkeypatch):
+    stf = tmp_path / "stockcarry_state.json"
+    stf.write_text(json.dumps({"stalegap": {"open": {"SKHX-20261126-s": {"name": "SKHX", "dir": "short_aster"}},
+                                            "offers": {"IBM-x": {"name": "IBM", "status": "offered"}}}}))
+    monkeypatch.setattr(dg, "CARRY_STATE", stf)
+    assert dg.stalegap_held() == {"SKHX"}
+    w, sent = run_checks(tmp_path, monkeypatch, Fake(a_bid=797.0), 3)        # would alert (see above)
+    assert sent == []
+    stf.write_text(json.dumps({"stalegap": {"open": {}, "offers": {}}}))      # trade closed: alerts again
+    w.check(datetime(2026, 11, 26, 15, tzinfo=timezone.utc).timestamp())
+    w.check(datetime(2026, 11, 26, 15, 1, tzinfo=timezone.utc).timestamp())
+    w.check(datetime(2026, 11, 26, 15, 2, tzinfo=timezone.utc).timestamp())
+    assert len(sent) == 1 and "div gap SKHX" in sent[0]
+    monkeypatch.setattr(dg, "CARRY_STATE", tmp_path / "missing.json")
+    assert dg.stalegap_held() == set()

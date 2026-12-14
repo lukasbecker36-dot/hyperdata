@@ -24,6 +24,7 @@ RULES
     off-hours quotes on thin Aster books are what the wait and the depth floor filter out).
   - Either way Aster must show >= $5k within 0.5% of the top on the side you'd trade.
   - Re-alerts when the gap grows another 0.5%; says when it closes (< 0.3%).
+  - Quiet on a name hyperaster's stale-gap module holds a trade in (it's the same gap, already traded).
 """
 import argparse
 import json
@@ -39,6 +40,8 @@ import telegram_notify as tg
 HL = "https://api.hyperliquid.xyz/info"
 ASTER = "https://fapi.asterdex.com"
 EXDIV = Path(os.environ.get("DIVGAP_EXDIV", "/opt/hyperaster/exdiv.json"))
+# owner, 14 Dec: stay quiet on a name hyperaster's stale-gap module already trades (same gap, nothing to add)
+CARRY_STATE = Path(os.environ.get("DIVGAP_CARRY_STATE", "/opt/hyperaster/data/stockcarry_state.json"))
 ALIAS = {"SKHX": "SKHYNIXUSDT", "SMSN": "SAMSUNGUSDT"}     # xyz name -> Aster symbol where they differ
 ASIA_OPEN = {"SKHX", "SMSN", "HYUNDAI", "SKHY", "KR200", "SOFTBANK", "JP225", "KIOXIA"}   # opens 00:00 UTC
 CAL_MIN, CAL_N = 0.010, 3
@@ -108,6 +111,16 @@ def step(st, name, g, in_cal):
     return None
 
 
+def stalegap_held(path: Path = None) -> set:
+    """Names hyperaster's stale-gap module holds or is opening (empty if its state can't be read)."""
+    try:
+        sg = json.loads((path or CARRY_STATE).read_text()).get("stalegap") or {}
+    except Exception:
+        return set()
+    return ({t.get("name") for t in (sg.get("open") or {}).values()} |
+            {o.get("name") for o in (sg.get("offers") or {}).values() if o.get("status") == "opening"}) - {None}
+
+
 def depth_usd(levels, top, band, side):
     """$ resting within `band` of the top price on one side of a book [[px, qty], ...]."""
     tot = 0.0
@@ -169,8 +182,9 @@ class Watch:
         today = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
         win = windows(cal, today)
         pst = self.st.setdefault("pairs", {})
+        held = stalegap_held()
         for n, sym in sorted(self.pairs.items()):
-            if n not in hl or sym not in book or min(book[sym]) <= 0:
+            if n not in hl or sym not in book or min(book[sym]) <= 0 or n in held:
                 continue
             hb, ha, hf = hl[n]
             ab, aa = book[sym]
