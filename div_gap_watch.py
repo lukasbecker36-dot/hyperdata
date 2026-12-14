@@ -24,7 +24,7 @@ RULES
     off-hours quotes on thin Aster books are what the wait and the depth floor filter out).
   - Either way Aster must show >= $5k within 0.5% of the top on the side you'd trade.
   - Re-alerts when the gap grows another 0.5%; says when it closes (< 0.3%).
-  - Quiet on a name hyperaster's stale-gap module holds a trade in (it's the same gap, already traded).
+  - Quiet on a name hyperaster's stale-gap module has traded, until that gap closes (< 0.3%); a later gap alerts.
 """
 import argparse
 import json
@@ -121,6 +121,23 @@ def stalegap_held(path: Path = None) -> set:
             {o.get("name") for o in (sg.get("offers") or {}).values() if o.get("status") == "opening"}) - {None}
 
 
+def stalegap_traded(path: Path = None, now: float = None) -> dict:
+    """name -> when hyperaster's stale-gap module last held it (now if it holds or is opening it, else the close
+    time of its latest trade)."""
+    now = now or time.time()
+    try:
+        sg = json.loads((path or CARRY_STATE).read_text()).get("stalegap") or {}
+    except Exception:
+        return {}
+    out = {}
+    for d in sg.get("done") or []:
+        if d.get("name") and d.get("closed"):
+            out[d["name"]] = max(out.get(d["name"], 0.0), float(d["closed"]))
+    for n in stalegap_held(path):
+        out[n] = now
+    return out
+
+
 def depth_usd(levels, top, band, side):
     """$ resting within `band` of the top price on one side of a book [[px, qty], ...]."""
     tot = 0.0
@@ -182,18 +199,27 @@ class Watch:
         today = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%d")
         win = windows(cal, today)
         pst = self.st.setdefault("pairs", {})
-        held = stalegap_held()
+        held, traded = stalegap_held(), stalegap_traded(now=now)
         for n, sym in sorted(self.pairs.items()):
-            if n not in hl or sym not in book or min(book[sym]) <= 0 or n in held:
+            if n not in hl or sym not in book or min(book[sym]) <= 0:
                 continue
             hb, ha, hf = hl[n]
             ab, aa = book[sym]
             g, side = gap(hb, ha, ab, aa)
+            raw = g
             if g > 0.25:
                 continue                                  # not the same thing (a different listing or units)
             if n in win:                                  # Aster pays its longs the dividend: that much is fair
                 g, side = excess(hb, ha, ab, aa, float(win[n].get("pct", 0)) / 100)
             ev = step(pst, n, g, n in win)
+            # owner, 14 Dec: a gap already traded through hyperaster stays quiet until it closes; a later gap alerts
+            ps = pst[n]
+            if traded.get(n, 0.0) > ps.get("cleared", 0.0):
+                ps["traded"] = True
+            if ps.get("traded"):
+                if raw < CLOSE and n not in held:              # the venues really met, dividend or not
+                    ps.update(traded=False, cleared=now, n=0, alerted=0.0)
+                continue
             if ev == "open" or ev == "grow":
                 dep = self.depth(sym, ab if side.startswith("short Aster") else aa,
                                  "bid" if side.startswith("short Aster") else "ask")

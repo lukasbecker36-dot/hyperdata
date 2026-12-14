@@ -106,18 +106,26 @@ def test_only_stock_listings_are_paired(tmp_path, monkeypatch):
     assert w.pairs == {"SKHX": "SKHYNIXUSDT"}                     # Aster's BBUSDT is a crypto coin
 
 
-def test_quiet_while_hyperaster_trades_the_name(tmp_path, monkeypatch):
+def test_quiet_while_traded_and_until_the_gap_closes(tmp_path, monkeypatch):
     stf = tmp_path / "stockcarry_state.json"
     stf.write_text(json.dumps({"stalegap": {"open": {"SKHX-20261126-s": {"name": "SKHX", "dir": "short_aster"}},
                                             "offers": {"IBM-x": {"name": "IBM", "status": "offered"}}}}))
     monkeypatch.setattr(dg, "CARRY_STATE", stf)
     assert dg.stalegap_held() == {"SKHX"}
-    w, sent = run_checks(tmp_path, monkeypatch, Fake(a_bid=797.0), 3)        # would alert (see above)
+    fake = Fake(a_bid=797.0)
+    w, sent = run_checks(tmp_path, monkeypatch, fake, 3)                     # would alert (see above)
     assert sent == []
-    stf.write_text(json.dumps({"stalegap": {"open": {}, "offers": {}}}))      # trade closed: alerts again
-    w.check(datetime(2026, 11, 26, 15, tzinfo=timezone.utc).timestamp())
-    w.check(datetime(2026, 11, 26, 15, 1, tzinfo=timezone.utc).timestamp())
-    w.check(datetime(2026, 11, 26, 15, 2, tzinfo=timezone.utc).timestamp())
+    t = datetime(2026, 11, 26, 15, tzinfo=timezone.utc).timestamp()
+    stf.write_text(json.dumps({"stalegap": {"open": {}, "offers": {}, "done": [{"name": "SKHX", "closed": t - 60}]}}))
+    for i in range(5):                                                       # trade closed, same gap: still quiet
+        w.check(t + 60 * i)
+    assert sent == []
+    fake.a_bid = 773.0                                                       # venues meet: the episode ends quietly
+    w.check(t + 600)
+    assert sent == []
+    fake.a_bid = 797.0                                                       # a new gap later alerts again
+    for i in range(3):
+        w.check(t + 3600 + 60 * i)
     assert len(sent) == 1 and "div gap SKHX" in sent[0]
     monkeypatch.setattr(dg, "CARRY_STATE", tmp_path / "missing.json")
-    assert dg.stalegap_held() == set()
+    assert dg.stalegap_held() == set() and dg.stalegap_traded() == {}
