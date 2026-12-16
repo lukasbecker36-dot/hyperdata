@@ -431,7 +431,8 @@ class Trader:
                 continue                                   # from before this trader existed
             why = self._skip_reason(st, cfg, sym, ts, mark, prem, pos, now)
             if why:
-                self.notify(f"⏭ wake live skipped {sym}: {why}")
+                if cfg["enabled"]:                         # paused with /wl off: skip quietly
+                    self.notify(f"⏭ wake live skipped {sym}: {why}")
                 continue
             try:
                 if cfg["mode"] == "live":
