@@ -603,7 +603,8 @@ def main():
             if t and t > w.load_state()["last_sweep"]:
                 for m in w.step(t):
                     print(m.replace("\n", " | "), flush=True)
-                    tg.send(m)
+                    if not (w.dir / "muted").exists():   # touch <datadir>/muted to silence Telegram (signals still logged)
+                        tg.send(m)
         except Exception as e:                       # never die on a bad log line
             print(f"step failed: {e}", flush=True)
         if a.once:
