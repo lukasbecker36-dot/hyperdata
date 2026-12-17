@@ -358,10 +358,11 @@ def build_reversal(snap, now, log=print):
     """Target {coin: usd} for the 1-day reversal book and the residual signal. Closes at 16:00 UTC come from the
     hourly candle that opened at 15:00 (its close); the current price is the snapshot mid."""
     days = REV["beta_days"] + 2
+    top = int(now // HOUR * HOUR)                            # closes are on the hour; `now` may not be
     def closes_at_hour(c):
         cl = candles(c, now - days * 86400 - 2 * HOUR, now)
         by = {t + HOUR: px for t, px in cl}                  # close time -> close
-        return [by.get(int(now - k * 86400)) for k in range(days, 0, -1)]   # oldest first, ends 24h ago
+        return [by.get(top - k * 86400) for k in range(days, 0, -1)]   # oldest first, ends 24h ago
     try:
         idx = closes_at_hour(REV["index"]) + [snap[REV["index"]]["mid"]]
     except Exception as e:
