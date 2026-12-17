@@ -159,3 +159,63 @@ def test_no_intraday_on_holiday(tmp_path):
     for h in range(24):
         sp.tick(st, snap, t0 + h * H, tmp_path, log=lambda m: None, builders=b)
     assert calls == []
+
+
+def test_reversal_book_holds_weekdays_only(tmp_path):
+    """Tue/Wed/Thu 16:00 UTC rebalances, flat at Fri 16:00, nothing Sat-Mon; skipped before a holiday."""
+    st = sp.load_state(tmp_path)
+    snap = {c: {"mid": 100.0, "funding": 0.0, "vol": 2e6} for c in "ABCD"}
+    calls = []
+
+    def rev(s, now, log):
+        calls.append(time_str(now))
+        return {"A": 1000.0, "B": -1000.0}, {}
+
+    b = {"carry": lambda s, n, l: ({}, {}), "intraday": lambda s, n, d, l: ({}, {}), "reversal": rev}
+    t0 = utc(2026, 12, 7, 0)                                   # Mon 7 Dec
+    for h in range(0, 7 * 24):
+        sp.tick(st, snap, t0 + h * H, tmp_path, log=lambda m: None, builders=b)
+        if h == 4 * 24 + 15:                                   # Fri 15:00: still held
+            assert st["reversal"]["pos"]
+    assert calls == ["2026-12-08 16", "2026-12-09 16", "2026-12-10 16"]
+    assert st["reversal"]["pos"] == {}                         # closed Fri 16:00
+    calls.clear()
+    st2 = sp.load_state(tmp_path / "x")
+    t1 = utc(2026, 11, 25, 0)                                  # Wed before Thanksgiving: next day closed
+    for h in range(24):
+        sp.tick(st2, snap, t1 + h * H, tmp_path / "x", log=lambda m: None, builders=b) if (tmp_path / "x").mkdir(exist_ok=True) is None else None
+    assert calls == []
+
+
+def time_str(ts):
+    import time
+    return time.strftime("%Y-%m-%d %H", time.gmtime(ts))
+
+
+def test_build_reversal_buys_laggards_after_removing_the_index(monkeypatch):
+    now = utc(2026, 12, 8, 16)
+    names = [f"N{i}" for i in range(12)]
+    snap = {c: {"mid": 100.0, "funding": 0.0, "vol": 2e6} for c in names + ["XYZ100"]}
+    import random
+    rnd = random.Random(2)
+    mkt = [rnd.gauss(0, 0.01) for _ in range(62)]
+
+    def fake_candles(c, start, end):
+        out, px = [], 100.0
+        k = int(c[1:]) if c != "XYZ100" else 0
+        b = 1.0 + 0.1 * k                                     # different betas
+        series = []
+        for d in range(62):
+            px *= 1 + (mkt[d] if c == "XYZ100" else b * mkt[d] + rnd.gauss(0, 0.002))
+            series.append(px)
+        for d, p in enumerate(series):                        # close at 16:00 of day d (oldest first, 62..1 days ago)
+            out.append((int(now - (62 - d) * 86400) - H, p))
+        return out
+    monkeypatch.setattr(sp, "candles", fake_candles)
+    last = {c: fake_candles(c, 0, 0)[-1][1] for c in names + ["XYZ100"]}
+    snap = {c: {"mid": last[c], "funding": 0.0, "vol": 2e6} for c in last}
+    snap["N3"]["mid"] = last["N3"] * 0.90                     # N3 fell 10% today on its own
+    snap["N7"]["mid"] = last["N7"] * 1.10                     # N7 rose 10% on its own
+    w, sig = sp.build_reversal(snap, now, log=lambda m: None)
+    assert w["N3"] > 0 and w["N7"] < 0 and sum(v for v in w.values() if v > 0) == pytest.approx(1000.0)
+    assert "XYZ100" not in w

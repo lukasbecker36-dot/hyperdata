@@ -19,6 +19,15 @@ US INTRADAY MOMENTUM ("intraday")
   $1,000 a side, inverse-vol weighted, needs >= $500k 24h volume. Close everything at 14:00 New York time.
   Backtest: Sharpe 2.8 dev / 2.5 holdout on the perps; 1.0 on 2-3 years of the underlying shares (2024 flat).
 
+1-DAY REVERSAL ("reversal", owner 17 Dec 2026, paper only)
+  Tue, Wed and Thu at 16:00 UTC (US session), when both that New York day and the next are full trading days: rank the
+  xyz perps (no FX / commodities / XYZ100 / SP500) with >= $1M 24h volume by their last-24h return minus beta x
+  XYZ100's (beta from 60 daily 16:00-to-16:00 returns). Buy the bottom 25%, short the top 25%, $1,000 a side, equal
+  weights; hold 24h; the whole book is replaced at the next rebalance and closed at Friday 16:00, so it never holds
+  across a weekend (the weekend part of this effect is the stale-oracle gap, traded elsewhere).
+  Study (scratchpad rev1d.py, May-Dec 2026, costs = each name's captured HL spread + fees): all days +35bp/day net,
+  t 2.2; this weekday-only rule +42bp/day, t 1.5 (85 days); names >= $1M/day +91bp/day, t 2.7.
+
 ACCOUNTING (per book): positions are $ notionals marked to the HL mid every hour; P&L = price + funding
 (longs pay the hourly rate, shorts receive it) - costs (2.5bp of every $ traded: ~0.9bp growth-mode taker
 fee + half spread). Results are on $1,000 a side; returns are quoted on that $1,000.
@@ -63,6 +72,8 @@ NOT_US_STOCK = FX_COMM | INDEX | ASIA | PREIPO
 # Since 18 Nov 2026: no name above 10% of its side (inverse vol had put a third of the long side in STRC), and
 # 4x isolated margin -- liquidated about 20% against entry (25% margin less ~5% maintenance), losing the margin.
 CARRY = dict(look_h=24, hold_d=3, q=0.2, min_vol=2e5, min_age_d=14, cap=0.10, lev=4, maint=0.05)
+REV = dict(hour=16, weekdays=(1, 2, 3), q=0.25, min_vol=1e6, beta_days=60, min_beta_days=20, index="XYZ100",
+           skip={"XYZ100", "SP500"})
 INTRA = dict(q=0.1, min_vol=5e5, min_names=3, entry=(11, 0), exit=(14, 0))   # New York wall clock
 # NYSE full closures and early closes (13:00 NY, before our 14:00 exit) -- skipped. Extend each year.
 NYSE_CLOSED = {"2026-11-26", "2026-12-25", "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31",
@@ -343,13 +354,57 @@ def build_intraday(snap, now, day, log=print):
     return long_short(sig, vol, INTRA["q"], min_n=INTRA["min_names"]), sig
 
 
+def build_reversal(snap, now, log=print):
+    """Target {coin: usd} for the 1-day reversal book and the residual signal. Closes at 16:00 UTC come from the
+    hourly candle that opened at 15:00 (its close); the current price is the snapshot mid."""
+    days = REV["beta_days"] + 2
+    def closes_at_hour(c):
+        cl = candles(c, now - days * 86400 - 2 * HOUR, now)
+        by = {t + HOUR: px for t, px in cl}                  # close time -> close
+        return [by.get(int(now - k * 86400)) for k in range(days, 0, -1)]   # oldest first, ends 24h ago
+    try:
+        idx = closes_at_hour(REV["index"]) + [snap[REV["index"]]["mid"]]
+    except Exception as e:
+        log(f"reversal: index candles failed ({e})")
+        return {}, {}
+    ri = [b / a - 1 if a and b else None for a, b in zip(idx, idx[1:])]
+    sig = {}
+    for c in eligible(snap, REV["min_vol"]):
+        if c in REV["skip"]:
+            continue
+        try:
+            px = closes_at_hour(c) + [snap[c]["mid"]]
+        except Exception as e:
+            log(f"reversal: {c} skipped ({e})")
+            continue
+        r = [b / a - 1 if a and b else None for a, b in zip(px, px[1:])]
+        pairs = [(x, y) for x, y in zip(r[:-1], ri[:-1]) if x is not None and y is not None]
+        if len(pairs) < REV["min_beta_days"] or r[-1] is None or ri[-1] is None:
+            continue
+        mx, my = statistics.mean(x for x, _ in pairs), statistics.mean(y for _, y in pairs)
+        vy = sum((y - my) ** 2 for _, y in pairs)
+        beta = sum((x - mx) * (y - my) for x, y in pairs) / vy if vy else 1.0
+        sig[c] = r[-1] - beta * ri[-1]
+    s = sorted(sig, key=sig.get)
+    n = int(len(s) * REV["q"])
+    if n < 3:
+        return {}, sig
+    w = {c: SIDE_USD / n for c in s[:n]}                     # laggards: buy
+    w.update({c: -SIDE_USD / n for c in s[-n:]})             # leaders: short
+    return w, sig
+
+
 # ------------------------------------------------------------------ storage
 def load_state(d):
     try:
-        return json.loads((d / "state.json").read_text())
+        st = json.loads((d / "state.json").read_text())
     except (FileNotFoundError, json.JSONDecodeError):
-        return {"carry": new_book(), "intraday": new_book(), "cohorts": [], "carry_day": None, "intra_day": None,
+        st = {"carry": new_book(), "intraday": new_book(), "cohorts": [], "carry_day": None, "intra_day": None,
                 "intra_open": False, "started": int(time.time()), "last_hour": None, "last_week_report": None}
+    st.setdefault("reversal", new_book())
+    st.setdefault("rev_day", None)
+    st.setdefault("rev_started", int(time.time()))
+    return st
 
 
 def save_state(d, st):
@@ -376,6 +431,7 @@ def tick(st, snap, now, d, log=print, builders=None):
     trades = []
     mark(st["carry"], snap, now, lev=CARRY["lev"], maint=CARRY["maint"], name="carry", trades=trades)
     mark(st["intraday"], snap, now)
+    mark(st["reversal"], snap, now)
     utc_day = time.strftime("%Y-%m-%d", time.gmtime(now))
     hour = time.gmtime(now).tm_hour
     if hour == 0 and st["carry_day"] != utc_day:
@@ -403,8 +459,20 @@ def tick(st, snap, now, d, log=print, builders=None):
                 f"{', '.join(c for c in w if w[c] < 0)}")
         else:
             log(f"intraday {day}: too few names, no trade")
+    if hour == REV["hour"] and st.get("rev_day") != utc_day:
+        st["rev_day"] = utc_day
+        wd = time.gmtime(now).tm_wday
+        ok = (wd in REV["weekdays"] and is_full_trading_day(ny_day(now)) and is_full_trading_day(ny_day(now + 86400)))
+        build = b.get("reversal") if builders else build_reversal
+        if ok and build:
+            w, _ = build(snap, now, log)
+            rebalance(st["reversal"], w, snap, now, "reversal", "16:00 UTC rebalance", trades)
+            log(f"reversal {utc_day}: long {', '.join(c for c in w if w[c] > 0)} | short "
+                f"{', '.join(c for c in w if w[c] < 0)}" if w else f"reversal {utc_day}: too few names, flat")
+        elif st["reversal"]["pos"]:
+            rebalance(st["reversal"], {}, snap, now, "reversal", "flat: no weekday hold ahead", trades)
     append(d / "trades.csv", TR_COLS, trades)
-    append(d / "equity.csv", EQ_COLS, [equity_row(st[n], n, now) for n in ("carry", "intraday")])
+    append(d / "equity.csv", EQ_COLS, [equity_row(st[n], n, now) for n in ("carry", "intraday", "reversal")])
     return trades
 
 
@@ -430,10 +498,13 @@ def report(datadir, now=None):
     lines = [f"<b>Stock-perp paper books</b> (HL xyz, $1,000 a side, 2.5bp/side costs) · since "
              f"{time.strftime('%d %b', time.gmtime(st['started']))}"]
     desc = {"carry": "Funding carry — short top-20% 24h funding, long bottom-20%, 3-day cohorts, rebalanced 00:00 UTC",
-            "intraday": "US intraday momentum — 11:00 NY buy top-10% / short bottom-10% move since last close, out 14:00 NY"}
-    bt = {"carry": "backtest SR 1.1 dev / 3.9 holdout", "intraday": "backtest SR 2.8 dev / 2.5 holdout (1.0 on 2y of shares)"}
+            "intraday": "US intraday momentum — 11:00 NY buy top-10% / short bottom-10% move since last close, out 14:00 NY",
+            "reversal": "1-day reversal — Tue-Thu 16:00 UTC buy bottom-25% / short top-25% XYZ100-hedged 24h move, hold 24h, "
+                        "flat Fri-Mon"}
+    bt = {"carry": "backtest SR 1.1 dev / 3.9 holdout", "intraday": "backtest SR 2.8 dev / 2.5 holdout (1.0 on 2y of shares)",
+          "reversal": "study +42bp/day net, t 1.5 (85 days); started " + time.strftime("%d %b", time.gmtime(st["rev_started"]))}
     combo = {}
-    for name in ("carry", "intraday"):
+    for name in ("carry", "intraday", "reversal"):
         b = st[name]
         tot = b["price"] + b["funding"] - b["cost"]
         days = _daily(rows, name)
@@ -462,10 +533,12 @@ def report(datadir, now=None):
                          + " | short " + ", ".join(f"{c} ${-p['usd']:,.0f}" for c, p in pos[::-1] if p["usd"] < 0))
         elif name == "intraday":
             lines.append("flat (trades 11:00-14:00 New York on full US trading days)")
+        elif name == "reversal":
+            lines.append("flat (holds Tue-Thu 16:00 UTC to the next day's 16:00 only)")
     if len(combo) >= 5:
         v = [combo[k] for k in sorted(combo)]
         sd = statistics.pstdev(v)
-        lines.append(f"\n<b>Both books</b>: {sum(v):+.1%} on $1,000 a side · Sharpe "
+        lines.append(f"\n<b>All books</b>: {sum(v):+.1%} on $1,000 a side · Sharpe "
                      f"{statistics.mean(v) / sd * math.sqrt(365) if sd else 0:+.1f} over {len(v)} days")
     lines.append("\n<i>Judge after 4-6 weeks: target live Sharpe ≥ 1 on both before risking money.</i>")
     return "\n".join(lines)
@@ -507,6 +580,8 @@ def dry():
         day = prev_trading_day(day)
     w, sig = build_intraday(snap, now, day)
     print("INTRADAY picks if entered now (usd):", {c: round(v) for c, v in sorted(w.items(), key=lambda kv: kv[1])})
+    w, sig = build_reversal(snap, now)
+    print("REVERSAL picks if rebalanced now (usd):", {c: round(v) for c, v in sorted(w.items(), key=lambda kv: kv[1])})
 
 
 def main():
